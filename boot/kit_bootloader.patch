@@ -1,0 +1,55 @@
+diff --git a/components/bootloader/subproject/main/bootloader_start.c b/components/bootloader/subproject/main/bootloader_start.c
+index 55bcc8b1..f89afba0 100644
+--- a/components/bootloader/subproject/main/bootloader_start.c
++++ b/components/bootloader/subproject/main/bootloader_start.c
+@@ -13,6 +13,10 @@
+ 
+ static const char *TAG = "boot";
+ 
++// Marker: Cardputer Kit looks for this string in the bootloader to know the launcher logic is present.
++static const char kit_tag[] = "CPKIT-BL1";
++static const char *volatile kit_tag_ptr = kit_tag;  // volatile: keeps the marker in the binary
++
+ static int select_partition_number(bootloader_state_t *bs);
+ static int selected_boot_partition(const bootloader_state_t *bs);
+ 
+@@ -80,6 +84,26 @@ static int selected_boot_partition(const bootloader_state_t *bs)
+     if (boot_index == INVALID_INDEX) {
+         return boot_index; // Unrecoverable failure (not due to corrupt ota data or bad partition contents)
+     }
++    if (kit_tag_ptr[0] != 'C') {
++        return INVALID_INDEX;
++    }
++    // ---- Cardputer Kit launcher policy ----
++    // The launcher lives in the TEST partition. An installed app starts only after a
++    // software restart while otadata selects it. Any other reset reason (power on, RST,
++    // USB reset, watchdog, deep sleep) starts the launcher.
++    if (bs->test.offset != 0) {
++        int rr = (int)esp_rom_get_reset_reason(0);
++        bool sw = (rr == RESET_REASON_CORE_SW || rr == RESET_REASON_CPU0_SW);
++        bool sel = false;
++        esp_ota_select_entry_t od[2];
++        if (bs->ota_info.offset != 0 && bootloader_common_read_otadata(&bs->ota_info, od) == ESP_OK) {
++            sel = (bootloader_common_get_active_otadata(od) != -1);
++        }
++        if (sw && sel) {
++            return boot_index;
++        }
++        return TEST_APP_INDEX;
++    }
+     if (esp_rom_get_reset_reason(0) != RESET_REASON_CORE_DEEP_SLEEP) {
+         // Factory firmware.
+ #ifdef CONFIG_BOOTLOADER_FACTORY_RESET
+diff --git a/components/bootloader_support/src/bootloader_utility.c b/components/bootloader_support/src/bootloader_utility.c
+index b28aa656..ee7fb2a8 100644
+--- a/components/bootloader_support/src/bootloader_utility.c
++++ b/components/bootloader_support/src/bootloader_utility.c
+@@ -489,7 +489,7 @@ void bootloader_utility_load_boot_image(const bootloader_state_t *bs, int start_
+             load_image(&image_data);
+         } else {
+             ESP_LOGE(TAG, "No bootable test partition in the partition table");
+-            bootloader_reset();
++            start_index = 0;  // Kit: fall back to the installed app instead of reset loop
+         }
+     }
+ 

@@ -1,0 +1,7 @@
+# Name,   Type, SubType, Offset,   Size
+# Kit лежит в разделе test (как M5 Launcher), чужое приложение ставится в app0.
+nvs,      data, nvs,     0x9000,   0x5000
+otadata,  data, ota,     0xe000,   0x2000
+kit,      app,  test,    0x10000,  0x280000
+app0,     app,  ota_0,   0x290000, 0x550000
+spiffs,   data, spiffs,  0x7e0000, 0x20000
