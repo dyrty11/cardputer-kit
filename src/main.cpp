@@ -26,7 +26,7 @@
 #include <esp_flash.h>
 #include <esp_system.h>
 
-#define KIT_VERSION "2.6"
+#define KIT_VERSION "2.7"
 #define IR_PIN 44
 #define IR_LEDC_CH 2
 #define SD_SCK 40
@@ -693,8 +693,22 @@ static bool textInput(const char *title, String &val, bool secret = false, size_
 //  SD-карта
 // =====================================================================
 
+// экран "не зависло": показать перед долгой операцией и время от времени во время неё
+static void loadingScreen(const String &label, int frame) {
+  header("Cardputer Kit");
+  txt(label, 120, 52, C_TEXT, 2, A_C);
+  const int w = 160, x = (240 - w) / 2, y = 78, seg = 34;
+  cv.fillRoundRect(x, y, w, 8, 4, C_PANEL2);
+  int span = (w - seg) * 2;
+  int c = (frame * 6) % span;
+  int pos = c <= (w - seg) ? c : span - c;
+  cv.fillRoundRect(x + pos, y, seg, 8, 4, ACC);
+  present();
+}
+
 static bool sdMount() {
   if (sdOk) return true;
+  loadingScreen("Mounting SD card...", 0);
   SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
   sdOk = SD.begin(SD_CS, SPI, 25000000);
   return sdOk;
@@ -3647,8 +3661,15 @@ struct AppEnt {
   uint32_t size;
 };
 
+static int appScanFrame = 0;
+
 static void appScanDir(std::vector<AppEnt> &v, const String &d, int depth) {
   for (auto &e : listDir(d)) {
+    if ((++appScanFrame & 7) == 0) {
+      char lbl[28];
+      snprintf(lbl, sizeof lbl, "Scanning SD... %u", (unsigned)v.size());
+      loadingScreen(lbl, appScanFrame);
+    }
     String p = joinPath(d, e.name);
     if (e.dir) {
       if (depth < 2 && e.name != "System Volume Information" && e.name[0] != '.') appScanDir(v, p, depth + 1);
@@ -3661,6 +3682,8 @@ static void appScanDir(std::vector<AppEnt> &v, const String &d, int depth) {
 
 static std::vector<AppEnt> appScan() {
   std::vector<AppEnt> v;
+  appScanFrame = 0;
+  loadingScreen("Scanning SD...", 0);
   String root = "/";
   appScanDir(v, root, 0);
   std::sort(v.begin(), v.end(), [](const AppEnt &a, const AppEnt &b) { return strcasecmp(a.name.c_str(), b.name.c_str()) < 0; });
@@ -5854,11 +5877,15 @@ static void modCc1101() {
     } else if (r == 3) {
       uint8_t pt = 0xFF, vr = 0xFF;
       bool ok = ccDetect(pt, vr);
-      char l1[40], l2[40], l3[40];
+      char l1[40], l2[40], l3[40], l4[40];
       snprintf(l1, sizeof l1, "chip: %s", ok ? "CC1101 found" : "not found");
-      snprintf(l2, sizeof l2, "PARTNUM 0x%02X  VERSION 0x%02X", pt, vr);
-      snprintf(l3, sizeof l3, "CS G%d  SCK G40 MOSI G14 MISO G39", rfCcCs);
-      infoCard("CC1101", {l1, l2, l3, "VERSION 0x14 is genuine, 0x04 clone", "RSSI scan: receive only"});
+      snprintf(l2, sizeof l2, "PARTNUM 0x%02X  VERSION 0x%02X (0x14 genuine)", pt, vr);
+      snprintf(l3, sizeof l3, "VCC 3V3   GND GND   (не 5V!)");
+      snprintf(l4, sizeof l4, "SCK G40  MOSI G14  MISO G39");
+      char l5[32], l6[16];
+      snprintf(l5, sizeof l5, "CSN G%-2d   GDO0 G%d", rfCcCs, rfCcGdo);
+      snprintf(l6, sizeof l6, "GDO2 - не используется");
+      infoCard("CC1101 wiring", {l1, l2, l3, l4, l5, l6, "RSSI scan: только приём"});
     } else if (r == 4) {
       int p = popup("Pin", {"CS pin", "GDO0 pin"});
       if (p == 0) rfPickPin("CS pin", rfCcCs, "gcc");
@@ -5974,11 +6001,13 @@ static void modNrf24() {
       nrfScanner();
     } else if (r == 1) {
       bool ok = nrDetect();
-      char l1[40], l2[48], l3[48];
+      char l1[40], l2[48], l3[40], l4[40], l5[32];
       snprintf(l1, sizeof l1, "chip: %s", ok ? "nRF24 found" : "not found");
       snprintf(l2, sizeof l2, "SETUP_AW 0x%02X  CONFIG 0x%02X", nrRead(0x03), nrRead(0x00));
-      snprintf(l3, sizeof l3, "CS G%d  CE G%d  SPI G40 G14 G39", rfNrCs, rfNrCe);
-      infoCard("nRF24L01", {l1, l2, l3, "Receive only: carrier scan"});
+      snprintf(l3, sizeof l3, "VCC 3V3   GND GND   (не 5V!)");
+      snprintf(l4, sizeof l4, "SCK G40  MOSI G14  MISO G39");
+      snprintf(l5, sizeof l5, "CSN G%-2d   CE G%d  IRQ - не нужен", rfNrCs, rfNrCe);
+      infoCard("nRF24L01 wiring", {l1, l2, l3, l4, l5, "Carrier scan: только приём"});
     } else if (r == 2) {
       rfPickPin("CS pin", rfNrCs, "gnc");
       rfBus();
@@ -6372,13 +6401,16 @@ static void modRfid() {
         rfPickPin("CS pin", rfPnCs, "gpn");
       }
     } else if (r == 5) {
-      infoCard("RFID/NFC", kind == NF_RC522
-                                ? std::vector<String>{"RC522: SPI, shared SCK G40",
-                                                       "MOSI G14 MISO G39", "CS/RST: see Pins",
-                                                       "Mifare, NTAG UID only"}
-                                : std::vector<String>{"PN532: SPI, shared SCK G40",
-                                                       "MOSI G14 MISO G39", "CS: see Pins",
-                                                       "Type A 106k, UID only"});
+      char lp[32];
+      if (kind == NF_RC522) {
+        snprintf(lp, sizeof lp, "SDA/CS G%-2d  RST G%d", rfRcCs, rfRcRst);
+        infoCard("RC522 wiring", {"VCC 3.3V   GND GND   (не 5V!)", "SCK G40  MOSI G14  MISO G39", lp,
+                                   "IRQ - не используется", "Mifare, NTAG, только UID"});
+      } else {
+        snprintf(lp, sizeof lp, "SS/CS G%d", rfPnCs);
+        infoCard("PN532 wiring", {"VCC 3.3V   GND GND   (не 5V!)", "SCK G40  MOSI G14  MISO G39", lp,
+                                   "переключатель на модуле: режим SPI", "Type A 106k, только UID"});
+      }
     } else {
       break;
     }
