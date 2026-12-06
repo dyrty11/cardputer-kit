@@ -26,7 +26,7 @@
 #include <esp_flash.h>
 #include <esp_system.h>
 
-#define KIT_VERSION "2.4"
+#define KIT_VERSION "2.5"
 #define IR_PIN 44
 #define IR_LEDC_CH 2
 #define SD_SCK 40
@@ -5439,13 +5439,14 @@ static void toolI2c() {
 
 // ---------------------------------------------------------------- Радио: общее
 
-static uint8_t rfCcCs = 5, rfNrCs = 5, rfNrCe = 6;
+static uint8_t rfCcCs = 5, rfNrCs = 5, rfNrCe = 6, rfCcGdo = 15;
 static const int8_t RF_CAND[] = {5, 6, 4, 3, 13, 15, 1, 2};
 
 static void rfPinsLoad() {
   rfCcCs = pf.getUChar("gcc", 5);
   rfNrCs = pf.getUChar("gnc", 5);
   rfNrCe = pf.getUChar("gne", 6);
+  rfCcGdo = pf.getUChar("ggd", 15);
 }
 
 static void rfPickPin(const char *title, uint8_t &pin, const char *key) {
@@ -5624,10 +5625,193 @@ static void cc1101Spectrum() {
   }
 }
 
+// ---------------------------------------------------------------- Sub-GHz: запись и повтор своего пульта
+// Только для своих ворот/шлагбаумов/розеток: записывает сырые импульсы OOK-пульта и повторяет их же.
+// Код с плавающей частотой (rolling code), как у современных автомобилей, так не открыть.
+
+#define SG_MAX 600
+static uint16_t sgPulse[SG_MAX];
+static int sgN = 0;
+static bool sgStartHigh = false;
+static double sgMhz = 433.92;
+
+static void sgRxMode() {
+  ccStrobe(0x36);          // SIDLE
+  ccWrite(0x02, 0x0D);     // IOCFG0: serial data output (async)
+  ccWrite(0x08, 0x32);     // PKTCTRL0: async serial mode
+  ccWrite(0x12, 0x30);     // MDMCFG2: OOK, без sync-слова
+  ccWrite(0x17, 0x30);     // MCSM1: остаться в RX
+  ccSetFreq(sgMhz);
+  pinMode(rfCcGdo, INPUT);
+  ccStrobe(0x34);          // SRX
+}
+
+static void sgTxMode() {
+  ccStrobe(0x36);
+  ccWrite(0x08, 0x32);
+  ccWrite(0x12, 0x30);
+  ccSetFreq(sgMhz);
+  pinMode(rfCcGdo, OUTPUT);
+  digitalWrite(rfCcGdo, LOW);
+}
+
+// слушает эфир до paузы в сигнале или таймаута; возвращает true, если что-то записалось
+static bool sgCapture(uint32_t timeoutMs) {
+  sgN = 0;
+  sgRxMode();
+  delay(2);
+  uint32_t t0 = millis();
+  bool last = digitalRead(rfCcGdo);
+  sgStartHigh = last;
+  uint32_t lastT = micros(), idleFrom = 0;
+  while (millis() - t0 < timeoutMs && sgN < SG_MAX) {
+    bool v = digitalRead(rfCcGdo);
+    if (v != last) {
+      uint32_t now = micros();
+      uint32_t d = now - lastT;
+      lastT = now;
+      last = v;
+      idleFrom = 0;
+      if (d > 40 && d < 60000) sgPulse[sgN++] = (uint16_t)(d > 65535 ? 65535 : d);
+    } else if (sgN > 8) {
+      if (!idleFrom) idleFrom = micros();
+      else if (micros() - idleFrom > 12000) break;  // 12 мс тишины - конец посылки
+    }
+  }
+  ccStrobe(0x36);
+  return sgN > 8;
+}
+
+static void sgSend() {
+  sgTxMode();
+  ccStrobe(0x35);  // STX
+  delayMicroseconds(300);
+  bool lvl = sgStartHigh;
+  digitalWrite(rfCcGdo, lvl);
+  for (int i = 0; i < sgN; i++) {
+    waitUs(sgPulse[i]);
+    lvl = !lvl;
+    digitalWrite(rfCcGdo, lvl);
+  }
+  ccStrobe(0x36);
+  pinMode(rfCcGdo, INPUT);
+}
+
+static bool sgSave(const String &name) {
+  SD.mkdir("/subghz");
+  File f = SD.open("/subghz/" + name + ".sgc", FILE_WRITE);
+  if (!f) return false;
+  float mhz = (float)sgMhz;
+  uint8_t sh = sgStartHigh ? 1 : 0;
+  uint16_t n = (uint16_t)sgN;
+  f.write((const uint8_t *)"SGC1", 4);
+  f.write((const uint8_t *)&mhz, 4);
+  f.write(&sh, 1);
+  f.write((const uint8_t *)&n, 2);
+  f.write((const uint8_t *)sgPulse, n * 2);
+  f.close();
+  return true;
+}
+
+static bool sgLoad(const String &path) {
+  File f = SD.open(path, FILE_READ);
+  if (!f) return false;
+  char magic[4];
+  float mhz;
+  uint8_t sh;
+  uint16_t n;
+  bool ok = f.read((uint8_t *)magic, 4) == 4 && memcmp(magic, "SGC1", 4) == 0 && f.read((uint8_t *)&mhz, 4) == 4 &&
+            f.read(&sh, 1) == 1 && f.read((uint8_t *)&n, 2) == 2 && n <= SG_MAX;
+  if (ok) ok = f.read((uint8_t *)sgPulse, n * 2) == n * 2;
+  f.close();
+  if (!ok) return false;
+  sgMhz = mhz;
+  sgStartHigh = sh;
+  sgN = n;
+  return true;
+}
+
+static void sgPickFreq() {
+  static const char *names[] = {"315.00 (US)", "390.00", "433.92 (EU)", "868.35 (EU)", "915.00 (US)"};
+  static const double freqs[] = {315.00, 390.00, 433.92, 868.35, 915.00};
+  int sel = 2;
+  for (int i = 0; i < 5; i++)
+    if (fabs(freqs[i] - sgMhz) < 0.01) sel = i;
+  int r = popup("Frequency", {names[0], names[1], names[2], names[3], names[4]}, sel);
+  if (r >= 0) sgMhz = freqs[r];
+}
+
+static void sgRecordScreen() {
+  sgPickFreq();
+  uint32_t t0 = millis();
+  for (int i = 0; i <= 20; i++) {  // маленькая анимация ожидания
+    header("Sub-GHz");
+    txt("Listening...", 120, 40, ACC, 2, A_C);
+    char b[24];
+    snprintf(b, sizeof b, "%.2f MHz", sgMhz);
+    txt(b, 120, 62, C_DIM, 0, A_C);
+    cv.fillRoundRect(60, 86, 120, 6, 3, C_PANEL2);
+    cv.fillRoundRect(60, 86, 6 * i, 6, 3, ACC);
+    footer("press the remote's button now");
+    present();
+    delay(10);
+  }
+  bool ok = sgCapture(4000);
+  (void)t0;
+  if (!ok) {
+    toast("No signal", C_WARN, 1200);
+    return;
+  }
+  char info[32];
+  snprintf(info, sizeof info, "%d pulses, %.2f MHz", sgN, sgMhz);
+  if (!confirmBox("Save code?")) return;
+  String name = "code";
+  if (!textInput("Name", name, false, 16, 2) || !name.length()) return;
+  bool ok2 = sgSave(name);
+  toast(ok2 ? "Saved" : "SD error", ok2 ? C_OK : C_BAD, 900);
+}
+
+static void sgListScreen() {
+  SD.mkdir("/subghz");
+  File d = SD.open("/subghz");
+  std::vector<String> names;
+  if (d) {
+    File e = d.openNextFile();
+    while (e) {
+      String n = e.name();
+      if (!e.isDirectory() && n.endsWith(".sgc")) names.push_back(n);
+      e = d.openNextFile();
+    }
+  }
+  if (names.empty()) {
+    toast("No saved codes", C_DIM, 1000);
+    return;
+  }
+  std::sort(names.begin(), names.end());
+  while (true) {
+    int r = popup("Codes", names);
+    if (r < 0) return;
+    String path = names[r];
+    if (!path.startsWith("/")) path = "/subghz/" + path;
+    int act = popup(names[r].c_str(), {"Send", "Delete"});
+    if (act == 0) {
+      if (sgLoad(path) && confirmBox("Send now?")) {
+        toast("Sending...", ACC, 10);
+        sgSend();
+        toast("Sent", C_OK, 800);
+      }
+    } else if (act == 1 && confirmBox("Delete code?")) {
+      SD.remove(path);
+      names.erase(names.begin() + r);
+      if (names.empty()) return;
+    }
+  }
+}
+
 static void modCc1101() {
   rfBus();
   while (true) {
-    int r = popup("CC1101", {"Spectrum", "Chip info", "Pins"});
+    int r = popup("CC1101", {"Spectrum", "Sub-GHz record", "Sub-GHz codes", "Chip info", "Pins"});
     if (r == 0) {
       uint8_t pt, vr;
       if (!ccDetect(pt, vr)) {
@@ -5638,15 +5822,34 @@ static void modCc1101() {
       }
       cc1101Spectrum();
     } else if (r == 1) {
+      uint8_t pt, vr;
+      if (!ccDetect(pt, vr)) {
+        toast("No chip found", C_BAD, 1200);
+        continue;
+      }
+      if (!sdMount()) {
+        toast("No SD card", C_BAD, 1200);
+        continue;
+      }
+      sgRecordScreen();
+    } else if (r == 2) {
+      if (!sdMount()) {
+        toast("No SD card", C_BAD, 1200);
+        continue;
+      }
+      sgListScreen();
+    } else if (r == 3) {
       uint8_t pt = 0xFF, vr = 0xFF;
       bool ok = ccDetect(pt, vr);
       char l1[40], l2[40], l3[40];
       snprintf(l1, sizeof l1, "chip: %s", ok ? "CC1101 found" : "not found");
       snprintf(l2, sizeof l2, "PARTNUM 0x%02X  VERSION 0x%02X", pt, vr);
       snprintf(l3, sizeof l3, "CS G%d  SCK G40 MOSI G14 MISO G39", rfCcCs);
-      infoCard("CC1101", {l1, l2, l3, "VERSION 0x14 is genuine, 0x04 clone", "Receive only: RSSI scan"});
-    } else if (r == 2) {
-      rfPickPin("CS pin", rfCcCs, "gcc");
+      infoCard("CC1101", {l1, l2, l3, "VERSION 0x14 is genuine, 0x04 clone", "RSSI scan: receive only"});
+    } else if (r == 4) {
+      int p = popup("Pin", {"CS pin", "GDO0 pin"});
+      if (p == 0) rfPickPin("CS pin", rfCcCs, "gcc");
+      else if (p == 1) rfPickPin("GDO0 pin", rfCcGdo, "ggd");
       rfBus();
     } else {
       break;
