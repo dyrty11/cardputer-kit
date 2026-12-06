@@ -26,7 +26,7 @@
 #include <esp_flash.h>
 #include <esp_system.h>
 
-#define KIT_VERSION "2.7"
+#define KIT_VERSION "2.8"
 #define IR_PIN 44
 #define IR_LEDC_CH 2
 #define SD_SCK 40
@@ -693,16 +693,25 @@ static bool textInput(const char *title, String &val, bool secret = false, size_
 //  SD-карта
 // =====================================================================
 
-// экран "не зависло": показать перед долгой операцией и время от времени во время неё
+// экран "не зависло": вращающиеся точки по кругу + подпись. Показать перед долгой операцией
+// и время от времени во время неё (frame растёт при каждом вызове - так точки крутятся).
+static void spinner(int cx, int cy, int frame) {
+  const int N = 10;
+  const float r = 15.0f;
+  for (int i = 0; i < N; i++) {
+    float a = frame * 0.28f - i * (6.2832f / N);
+    int x = cx + (int)lroundf(r * cosf(a));
+    int y = cy + (int)lroundf(r * sinf(a) * 0.88f);
+    int fade = 100 - i * (88 / N);
+    if (fade < 14) fade = 14;
+    cv.fillCircle(x, y, i == 0 ? 3 : 2, shade(ACC, fade));
+  }
+}
+
 static void loadingScreen(const String &label, int frame) {
   header("Cardputer Kit");
-  txt(label, 120, 52, C_TEXT, 2, A_C);
-  const int w = 160, x = (240 - w) / 2, y = 78, seg = 34;
-  cv.fillRoundRect(x, y, w, 8, 4, C_PANEL2);
-  int span = (w - seg) * 2;
-  int c = (frame * 6) % span;
-  int pos = c <= (w - seg) ? c : span - c;
-  cv.fillRoundRect(x + pos, y, seg, 8, 4, ACC);
+  spinner(120, 62, frame);
+  txt(label, 120, 92, C_DIM, 0, A_C);
   present();
 }
 
@@ -858,11 +867,14 @@ static int lastScanCode = 0;
 
 // Блокирующий скан (2-5 с): так надёжнее, чем асинхронный.
 static void wifiScanNow() {
-  header("Wi-Fi");
-  txt("Scanning...", 120, 52, C_DIM, 2, A_C);
-  for (int i = 0; i < 12; i++) cv.fillCircle(84 + i * 6, 84, 2, i % 3 == 0 ? ACC : C_PANEL2);
-  footer("please wait");
-  present();
+  for (int f = 0; f < 16; f++) {
+    header("Wi-Fi");
+    spinner(120, 58, f);
+    txt("Scanning...", 120, 88, C_DIM, 0, A_C);
+    footer("please wait");
+    present();
+    delay(15);
+  }
   nets.clear();
   WiFi.mode(WIFI_STA);
   if (!wifiConnected()) WiFi.disconnect();
@@ -1219,9 +1231,7 @@ static void bleInfo(BleDev &d) {
 }
 
 static void modBle() {
-  header("Bluetooth");
-  txt("Starting BLE...", 120, 60, C_DIM, 2, A_C);
-  present();
+  loadingScreen("Starting BLE...", 0);
   BLEDevice::init("Cardputer");
   BLEScan *scan = BLEDevice::getScan();
   scan->setActiveScan(true);
@@ -1233,12 +1243,15 @@ static void modBle() {
   while (true) {
     if (doScan) {
       doScan = false;
-      // сканирование блокирующее (5 с), рисуем статичный экран
-      header("Bluetooth");
-      txt("Scanning...", 120, 52, C_DIM, 2, A_C);
-      for (int i = 0; i < 12; i++) cv.fillCircle(84 + i * 6, 84, 2, i % 3 == 0 ? ACC : C_PANEL2);
-      footer("please wait");
-      present();
+      // сканирование блокирующее (5 с): крутим спиннер перед вызовом, дальше экран статичный
+      for (int f = 0; f < 16; f++) {
+        header("Bluetooth");
+        spinner(120, 58, f);
+        txt("Scanning...", 120, 88, C_DIM, 0, A_C);
+        footer("please wait");
+        present();
+        delay(15);
+      }
       BLEScanResults res = scan->start(5, false);
       devs.clear();
       for (int i = 0; i < res.getCount(); i++) {
