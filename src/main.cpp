@@ -26,7 +26,7 @@
 #include <esp_flash.h>
 #include <esp_system.h>
 
-#define KIT_VERSION "2.5"
+#define KIT_VERSION "2.6"
 #define IR_PIN 44
 #define IR_LEDC_CH 2
 #define SD_SCK 40
@@ -5440,6 +5440,7 @@ static void toolI2c() {
 // ---------------------------------------------------------------- Радио: общее
 
 static uint8_t rfCcCs = 5, rfNrCs = 5, rfNrCe = 6, rfCcGdo = 15;
+static uint8_t rfRcCs = 4, rfRcRst = 3, rfPnCs = 13;
 static const int8_t RF_CAND[] = {5, 6, 4, 3, 13, 15, 1, 2};
 
 static void rfPinsLoad() {
@@ -5447,6 +5448,9 @@ static void rfPinsLoad() {
   rfNrCs = pf.getUChar("gnc", 5);
   rfNrCe = pf.getUChar("gne", 6);
   rfCcGdo = pf.getUChar("ggd", 15);
+  rfRcCs = pf.getUChar("grc", 4);
+  rfRcRst = pf.getUChar("grr", 3);
+  rfPnCs = pf.getUChar("gpn", 13);
 }
 
 static void rfPickPin(const char *title, uint8_t &pin, const char *key) {
@@ -5481,6 +5485,12 @@ static void rfBus() {
   digitalWrite(rfCcCs, HIGH);
   pinMode(rfNrCs, OUTPUT);
   digitalWrite(rfNrCs, HIGH);
+  pinMode(rfRcCs, OUTPUT);
+  digitalWrite(rfRcCs, HIGH);
+  pinMode(rfRcRst, OUTPUT);
+  digitalWrite(rfRcRst, HIGH);
+  pinMode(rfPnCs, OUTPUT);
+  digitalWrite(rfPnCs, HIGH);
 }
 
 static void rfBusDone() {
@@ -5489,6 +5499,9 @@ static void rfBusDone() {
   pinMode(rfCcCs, INPUT);
   pinMode(rfNrCs, INPUT);
   pinMode(rfNrCe, INPUT);
+  pinMode(rfRcCs, INPUT);
+  pinMode(rfRcRst, INPUT);
+  pinMode(rfPnCs, INPUT);
 }
 
 // ---------------------------------------------------------------- CC1101
@@ -5979,15 +5992,409 @@ static void modNrf24() {
   rfBusDone();
 }
 
+// ---------------------------------------------------------------- RFID/NFC: только чтение и сравнение UID
+// Клонирование чужих карт (запись блоков, подбор ключей, magic-болванки) сюда не входит -
+// только прочитать и узнать свою метку, как делает любой бесконтактный считыватель.
+
+// ---- RC522 (SPI, 13.56 МГц, Mifare/NTAG, cascade level 1 и 2) ----
+#define RC_COMMAND 0x01
+#define RC_COMIRQ 0x04
+#define RC_ERROR 0x06
+#define RC_FIFODATA 0x09
+#define RC_FIFOLEVEL 0x0A
+#define RC_BITFRAMING 0x0D
+#define RC_MODE 0x11
+#define RC_TXCONTROL 0x14
+#define RC_TXASK 0x15
+#define RC_CRCRESULTM 0x21
+#define RC_CRCRESULTL 0x22
+#define RC_TMODE 0x2A
+#define RC_TPRESCALER 0x2B
+#define RC_TRELOADH 0x2C
+#define RC_TRELOADL 0x2D
+#define RC_VERSION 0x37
+
+static uint8_t rcXfer(uint8_t a, uint8_t v, bool write) {
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
+  digitalWrite(rfRcCs, LOW);
+  SPI.transfer(write ? ((a << 1) & 0x7E) : (((a << 1) & 0x7E) | 0x80));
+  uint8_t r = SPI.transfer(v);
+  digitalWrite(rfRcCs, HIGH);
+  SPI.endTransaction();
+  return r;
+}
+static uint8_t rcRead(uint8_t a) { return rcXfer(a, 0, false); }
+static void rcWrite(uint8_t a, uint8_t v) { rcXfer(a, v, true); }
+static void rcMask(uint8_t a, uint8_t m, bool set) { rcWrite(a, set ? (rcRead(a) | m) : (rcRead(a) & ~m)); }
+
+static bool rcInit() {
+  digitalWrite(rfRcRst, LOW);
+  delayMicroseconds(5);
+  digitalWrite(rfRcRst, HIGH);
+  delay(3);
+  rcWrite(RC_COMMAND, 0x0F);  // SoftReset
+  delay(50);
+  rcWrite(RC_TMODE, 0x8D);
+  rcWrite(RC_TPRESCALER, 0x3E);
+  rcWrite(RC_TRELOADL, 30);
+  rcWrite(RC_TRELOADH, 0);
+  rcWrite(RC_TXASK, 0x40);
+  rcWrite(RC_MODE, 0x3D);
+  rcMask(RC_TXCONTROL, 0x03, true);  // антенна вкл
+  return rcRead(RC_VERSION) != 0x00 && rcRead(RC_VERSION) != 0xFF;
+}
+
+// команда PCD_TRANSCEIVE: отправить sendData, получить до *backLen байт
+static bool rcToCard(const uint8_t *send, uint8_t sendLen, uint8_t *back, uint8_t *backLen) {
+  rcWrite(RC_COMMAND, 0x00);
+  rcWrite(RC_COMIRQ, 0x7F);
+  rcWrite(RC_FIFOLEVEL, 0x80);
+  for (uint8_t i = 0; i < sendLen; i++) rcWrite(RC_FIFODATA, send[i]);
+  rcWrite(RC_COMMAND, 0x0C);  // Transceive
+  rcMask(RC_BITFRAMING, 0x80, true);
+  uint32_t t0 = millis();
+  uint8_t irq;
+  do { irq = rcRead(RC_COMIRQ); } while (!(irq & 0x30) && millis() - t0 < 60);
+  rcMask(RC_BITFRAMING, 0x80, false);
+  if (millis() - t0 >= 60 || (rcRead(RC_ERROR) & 0x1B)) return false;
+  uint8_t n = rcRead(RC_FIFOLEVEL);
+  if (n > *backLen) n = *backLen;
+  for (uint8_t i = 0; i < n; i++) back[i] = rcRead(RC_FIFODATA);
+  *backLen = n;
+  return n > 0;
+}
+
+static bool rcRequestA() {
+  rcWrite(RC_BITFRAMING, 0x07);
+  uint8_t cmd = 0x26, back[4], len = 4;
+  bool ok = rcToCard(&cmd, 1, back, &len);
+  rcWrite(RC_BITFRAMING, 0x00);
+  return ok;
+}
+
+static bool rcCrc(const uint8_t *d, uint8_t n, uint8_t *out2) {
+  rcWrite(RC_COMMAND, 0x00);
+  rcMask(0x05, 0x04, false);  // DivIrqReg CRCIRq
+  rcWrite(RC_FIFOLEVEL, 0x80);
+  for (uint8_t i = 0; i < n; i++) rcWrite(RC_FIFODATA, d[i]);
+  rcWrite(RC_COMMAND, 0x03);  // CalcCRC
+  uint32_t t0 = millis();
+  while (!(rcRead(0x05) & 0x04) && millis() - t0 < 50) {}
+  if (millis() - t0 >= 50) return false;
+  out2[0] = rcRead(RC_CRCRESULTL);
+  out2[1] = rcRead(RC_CRCRESULTM);
+  return true;
+}
+
+// один уровень каскада анти-коллизии+выбора; возвращает 4 полученных байта UID (или CT+3 байта) в out
+static bool rcCascade(uint8_t level, uint8_t *out4, bool &isCascadeTag) {
+  uint8_t sel = level == 1 ? 0x93 : (level == 2 ? 0x95 : 0x97);
+  uint8_t req[2] = {sel, 0x20};
+  uint8_t back[5], len = 5;
+  if (!rcToCard(req, 2, back, &len) || len < 5) return false;
+  uint8_t bcc = back[0] ^ back[1] ^ back[2] ^ back[3];
+  if (bcc != back[4]) return false;
+  memcpy(out4, back, 4);
+  isCascadeTag = (back[0] == 0x88);
+  uint8_t sframe[9] = {sel, 0x70, back[0], back[1], back[2], back[3], back[4]};
+  if (!rcCrc(sframe, 7, sframe + 7)) return false;
+  uint8_t sback[3], slen = 3;
+  return rcToCard(sframe, 9, sback, &slen);
+}
+
+// полный UID 4 или 7 байт
+static bool rcReadUid(uint8_t *uid, uint8_t &uidLen) {
+  if (!rcRequestA()) return false;
+  uint8_t l1[4];
+  bool casc1;
+  if (!rcCascade(1, l1, casc1)) return false;
+  if (!casc1) {
+    memcpy(uid, l1, 4);
+    uidLen = 4;
+    return true;
+  }
+  memcpy(uid, l1 + 1, 3);  // байт 0 был 0x88 (CT), не часть UID
+  uint8_t l2[4];
+  bool casc2;
+  if (!rcCascade(2, l2, casc2)) return false;
+  if (!casc2) {
+    memcpy(uid + 3, l2, 4);
+    uidLen = 7;
+    return true;
+  }
+  memcpy(uid + 3, l2 + 1, 3);
+  uint8_t l3[4];
+  bool casc3;
+  if (!rcCascade(3, l3, casc3) || casc3) return false;
+  memcpy(uid + 6, l3, 4);
+  uidLen = 10;
+  return true;
+}
+
+// ---- PN532 (SPI, режим кадров 00 00 FF ...) ----
+static void pnWriteByte(uint8_t b) {  // PN532 ждёт младший бит первым
+  SPI.beginTransaction(SPISettings(1000000, LSBFIRST, SPI_MODE0));
+  SPI.transfer(b);
+  SPI.endTransaction();
+}
+static uint8_t pnReadByte() {
+  SPI.beginTransaction(SPISettings(1000000, LSBFIRST, SPI_MODE0));
+  uint8_t r = SPI.transfer(0x00);
+  SPI.endTransaction();
+  return r;
+}
+
+static bool pnReady() {
+  digitalWrite(rfPnCs, LOW);
+  pnWriteByte(0x02);
+  uint8_t s = pnReadByte();
+  digitalWrite(rfPnCs, HIGH);
+  return s & 1;
+}
+
+static void pnCommand(const uint8_t *data, uint8_t len) {  // data[0] = код команды
+  uint8_t sum = 0xD4;
+  for (uint8_t i = 0; i < len; i++) sum += data[i];
+  uint8_t lcs = (uint8_t)(~(len + 1) + 1);
+  uint8_t dcs = (uint8_t)(~sum + 1);
+  digitalWrite(rfPnCs, LOW);
+  pnWriteByte(0x01);
+  uint8_t pre[6] = {0x00, 0x00, 0xFF, (uint8_t)(len + 1), lcs, 0xD4};
+  for (uint8_t i = 0; i < 6; i++) pnWriteByte(pre[i]);
+  for (uint8_t i = 0; i < len; i++) pnWriteByte(data[i]);
+  pnWriteByte(dcs);
+  pnWriteByte(0x00);
+  digitalWrite(rfPnCs, HIGH);
+}
+
+static bool pnWaitAck(uint32_t ms) {
+  uint32_t t0 = millis();
+  while (!pnReady()) {
+    if (millis() - t0 > ms) return false;
+    delay(2);
+  }
+  digitalWrite(rfPnCs, LOW);
+  pnWriteByte(0x03);
+  uint8_t ack[6];
+  for (uint8_t i = 0; i < 6; i++) ack[i] = pnReadByte();
+  digitalWrite(rfPnCs, HIGH);
+  return ack[3] == 0xFF && ack[4] == 0x00;  // 00 00 FF 00 FF 00
+}
+
+// читает ответ в buf, возвращает длину полезных данных после TFI+код команды
+static int pnReadResp(uint8_t *buf, uint8_t cap, uint32_t ms) {
+  uint32_t t0 = millis();
+  while (!pnReady()) {
+    if (millis() - t0 > ms) return -1;
+    delay(2);
+  }
+  digitalWrite(rfPnCs, LOW);
+  pnWriteByte(0x03);
+  uint8_t pre[5];
+  for (uint8_t i = 0; i < 5; i++) pre[i] = pnReadByte();
+  if (pre[0] != 0x00 || pre[1] != 0x00 || pre[2] != 0xFF) {
+    digitalWrite(rfPnCs, HIGH);
+    return -1;
+  }
+  uint8_t len = pre[3];  // TFI + данные
+  if (len < 1) len = 1;
+  uint8_t tfi = pnReadByte();
+  uint8_t n = len - 1;
+  if (n > cap) n = cap;
+  for (uint8_t i = 0; i < n; i++) buf[i] = pnReadByte();
+  pnReadByte();
+  pnReadByte();  // DCS, postamble
+  digitalWrite(rfPnCs, HIGH);
+  (void)tfi;
+  return n;
+}
+
+static bool pnWake() {
+  uint8_t cmd[1] = {0x02};  // GetFirmwareVersion
+  pnCommand(cmd, 1);
+  if (!pnWaitAck(20)) return false;
+  uint8_t resp[8];
+  return pnReadResp(resp, 8, 100) >= 2;
+}
+
+static bool pnReadUid(uint8_t *uid, uint8_t &uidLen) {
+  uint8_t cmd[3] = {0x4A, 1, 0x00};  // InListPassiveTarget, 1 карта, 106 кбит Type A
+  pnCommand(cmd, 3);
+  if (!pnWaitAck(20)) return false;
+  uint8_t resp[24];
+  int n = pnReadResp(resp, 24, 300);
+  // resp: код-ответа(0x4B), NbTg, Tg, SENS_RES(2), SEL_RES, NFCIDLength, NFCID...
+  if (n < 8 || resp[1] == 0) return false;
+  uint8_t idLen = resp[6];
+  if (idLen > 10) idLen = 10;
+  memcpy(uid, resp + 7, idLen);
+  uidLen = idLen;
+  return true;
+}
+
+// ---- общий экран: один тип ридера, читать/сравнивать/сохранять UID ----
+enum { NF_RC522 = 0, NF_PN532 = 1 };
+
+static String uidHex(const uint8_t *u, uint8_t n) {
+  String s;
+  char b[4];
+  for (uint8_t i = 0; i < n; i++) {
+    snprintf(b, sizeof b, "%02X", u[i]);
+    s += b;
+    if (i + 1 < n) s += ':';
+  }
+  return s;
+}
+
+static bool nfReadOnce(int kind, uint8_t *uid, uint8_t &len) {
+  if (kind == NF_RC522) return rcInit() && rcReadUid(uid, len);
+  return pnWake() && pnReadUid(uid, len);
+}
+
+static void nfScanScreen(int kind) {
+  uint8_t uid[10], len = 0;
+  uint32_t t0 = millis();
+  bool found = false;
+  while (millis() - t0 < 4000) {
+    Ev e = pollKeys();
+    if (e.any && isBack(e)) return;
+    if (nfReadOnce(kind, uid, len)) {
+      found = true;
+      break;
+    }
+    header("RFID/NFC");
+    txt("Hold the tag...", 120, 50, ACC, 2, A_C);
+    int p = (int)((millis() - t0) * 180 / 4000);
+    cv.fillRoundRect(30, 76, 180, 6, 3, C_PANEL2);
+    cv.fillRoundRect(30, 76, p, 6, 3, ACC);
+    footer("` cancel");
+    present();
+  }
+  if (!found) {
+    toast("No tag found", C_WARN, 1100);
+    return;
+  }
+  String hex = uidHex(uid, len);
+  char l2[16];
+  snprintf(l2, sizeof l2, "%u bytes", len);
+  infoCard("Tag found", {hex, l2, "Enter/any key - back"});
+  SD.mkdir("/rfid");
+  if (confirmBox("Save UID?")) {
+    String name = "tag";
+    if (textInput("Name", name, false, 16, 2) && name.length()) {
+      File f = SD.open("/rfid/" + name + ".uid", FILE_WRITE);
+      if (f) {
+        f.println(hex);
+        f.close();
+        toast("Saved", C_OK, 800);
+      }
+    }
+  }
+}
+
+static void nfCompareScreen(int kind) {
+  File d = SD.open("/rfid");
+  std::vector<String> names;
+  if (d) {
+    File e = d.openNextFile();
+    while (e) {
+      String n = e.name();
+      if (!e.isDirectory() && n.endsWith(".uid")) names.push_back(n);
+      e = d.openNextFile();
+    }
+  }
+  if (names.empty()) {
+    toast("No saved tags", C_DIM, 1000);
+    return;
+  }
+  std::sort(names.begin(), names.end());
+  uint8_t uid[10], len = 0;
+  uint32_t t0 = millis();
+  bool found = false;
+  while (millis() - t0 < 4000) {
+    Ev e = pollKeys();
+    if (e.any && isBack(e)) return;
+    if (nfReadOnce(kind, uid, len)) {
+      found = true;
+      break;
+    }
+    header("RFID/NFC");
+    txt("Hold the tag...", 120, 50, ACC, 2, A_C);
+    footer("` cancel");
+    present();
+  }
+  if (!found) {
+    toast("No tag found", C_WARN, 1100);
+    return;
+  }
+  String hex = uidHex(uid, len);
+  for (auto &n : names) {
+    String path = "/rfid/" + n;
+    File f = SD.open(path, FILE_READ);
+    if (!f) continue;
+    String saved = f.readStringUntil('\n');
+    f.close();
+    saved.trim();
+    if (saved == hex) {
+      infoCard("Match", {n.substring(0, n.length() - 4), hex});
+      return;
+    }
+  }
+  infoCard("No match", {hex, "not in saved list"});
+}
+
+static void modRfid() {
+  int kind = pf.getUChar("nfk", NF_RC522);
+  while (true) {
+    int r = popup("RFID/NFC", {kind == NF_RC522 ? "> RC522" : "RC522", kind == NF_PN532 ? "> PN532" : "PN532",
+                                "Scan tag", "Compare to saved", "Pins", "Info"});
+    if (r == 0 || r == 1) {
+      kind = r;
+      pf.putUChar("nfk", kind);
+    } else if (r == 2) {
+      rfBus();
+      nfScanScreen(kind);
+      rfBusDone();
+    } else if (r == 3) {
+      if (!sdMount()) {
+        toast("No SD card", C_BAD, 1200);
+        continue;
+      }
+      rfBus();
+      nfCompareScreen(kind);
+      rfBusDone();
+    } else if (r == 4) {
+      if (kind == NF_RC522) {
+        int p = popup("Pin", {"CS pin", "RST pin"});
+        if (p == 0) rfPickPin("CS pin", rfRcCs, "grc");
+        else if (p == 1) rfPickPin("RST pin", rfRcRst, "grr");
+      } else {
+        rfPickPin("CS pin", rfPnCs, "gpn");
+      }
+    } else if (r == 5) {
+      infoCard("RFID/NFC", kind == NF_RC522
+                                ? std::vector<String>{"RC522: SPI, shared SCK G40",
+                                                       "MOSI G14 MISO G39", "CS/RST: see Pins",
+                                                       "Mifare, NTAG UID only"}
+                                : std::vector<String>{"PN532: SPI, shared SCK G40",
+                                                       "MOSI G14 MISO G39", "CS: see Pins",
+                                                       "Type A 106k, UID only"});
+    } else {
+      break;
+    }
+  }
+}
+
 static void modGpio() {
   rfPinsLoad();
   while (true) {
-    int r = popup("GPIO", {"Pins", "I2C scan", "CC1101 sub-GHz", "nRF24 2.4 GHz", "Pin map"});
+    int r = popup("GPIO", {"Pins", "I2C scan", "CC1101 sub-GHz", "nRF24 2.4 GHz", "RFID/NFC", "Pin map"});
     if (r == 0) toolPins();
     else if (r == 1) toolI2c();
     else if (r == 2) modCc1101();
     else if (r == 3) modNrf24();
-    else if (r == 4)
+    else if (r == 4) modRfid();
+    else if (r == 5)
       infoCard("EXT 14-pin / Grove",
                {"left : G3 G4 G6 G40 G14 G39 G5", "right: 5VIN GND 5VOUT G8 G9 G13 G15",
                 "Grove: G1 G2 5V GND", "Busy: G8/G9 (kbd, IMU, audio I2C)", "Shared with SD: G40 G14 G39",
