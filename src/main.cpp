@@ -26,7 +26,7 @@
 #include <esp_flash.h>
 #include <esp_system.h>
 
-#define KIT_VERSION "2.8"
+#define KIT_VERSION "2.9"
 #define IR_PIN 44
 #define IR_LEDC_CH 2
 #define SD_SCK 40
@@ -3911,6 +3911,184 @@ static void usbKeyboard() {
   usbLeave();
 }
 
+// ---------- BadUSB: Ducky Script со своей SD-карты ----------
+// Автоматизация СВОЕГО компьютера: макросы, настройка, резервные скрипты.
+// Kit не притворяется другим устройством и не обходит защиту - это та же USB-клавиатура,
+// что и выше, просто текст для неё берётся из файла, а не с клавиш.
+
+static uint8_t duckyKeyCode(const String &w) {
+  if (w == "ENTER") return KEY_RETURN;
+  if (w == "TAB") return KEY_TAB;
+  if (w == "SPACE") return ' ';
+  if (w == "ESC" || w == "ESCAPE") return KEY_ESC;
+  if (w == "BACKSPACE") return KEY_BACKSPACE;
+  if (w == "DELETE" || w == "DEL") return KEY_DELETE;
+  if (w == "HOME") return KEY_HOME;
+  if (w == "END") return KEY_END;
+  if (w == "INSERT") return KEY_INSERT;
+  if (w == "PAGEUP") return KEY_PAGE_UP;
+  if (w == "PAGEDOWN") return KEY_PAGE_DOWN;
+  if (w == "CAPSLOCK") return KEY_CAPS_LOCK;
+  if (w == "UP" || w == "UPARROW") return KEY_UP_ARROW;
+  if (w == "DOWN" || w == "DOWNARROW") return KEY_DOWN_ARROW;
+  if (w == "LEFT" || w == "LEFTARROW") return KEY_LEFT_ARROW;
+  if (w == "RIGHT" || w == "RIGHTARROW") return KEY_RIGHT_ARROW;
+  if (w.length() >= 2 && w[0] == 'F') {
+    int n = w.substring(1).toInt();
+    if (n >= 1 && n <= 12) return KEY_F1 + (n - 1);
+  }
+  return 0;
+}
+
+static bool duckyModCode(const String &w, uint8_t &code) {
+  if (w == "CTRL" || w == "CONTROL") code = KEY_LEFT_CTRL;
+  else if (w == "SHIFT") code = KEY_LEFT_SHIFT;
+  else if (w == "ALT") code = KEY_LEFT_ALT;
+  else if (w == "GUI" || w == "WINDOWS" || w == "CMD") code = KEY_LEFT_GUI;
+  else return false;
+  return true;
+}
+
+static void duckyRun(const String &path) {
+  File f = SD.open(path, FILE_READ);
+  if (!f) {
+    toast("Can't open file", C_BAD, 1000);
+    return;
+  }
+  for (int s = 3; s > 0; s--) {  // время переключиться на нужное окно
+    header("BadUSB");
+    char b[20];
+    snprintf(b, sizeof b, "Starting in %d...", s);
+    txt(b, 120, 50, ACC, 2, A_C);
+    txt("switch to the target window", 120, 76, C_DIM, 0, A_C);
+    footer("` cancel");
+    present();
+    uint32_t t0 = millis();
+    bool cancel = false;
+    while (millis() - t0 < 1000) {
+      Ev e = pollKeys();
+      if (e.any && isBack(e)) {
+        cancel = true;
+        break;
+      }
+      delay(10);
+    }
+    if (cancel) {
+      f.close();
+      return;
+    }
+  }
+  hidKb.begin();
+  usbBegin("Cardputer Keyboard");
+  delay(500);  // дать хосту опознать устройство
+  uint32_t defDelay = 0;
+  int line = 0;
+  bool stop = false;
+  while (f.available() && !stop) {
+    String ln = f.readStringUntil('\n');
+    ln.trim();
+    line++;
+    String cmd = ln;
+    int sp = ln.indexOf(' ');
+    String arg = "";
+    if (sp >= 0) {
+      cmd = ln.substring(0, sp);
+      arg = ln.substring(sp + 1);
+    }
+    String cmdU = cmd;
+    cmdU.toUpperCase();
+    if (!ln.length() || cmdU == "REM") {
+      // пусто или комментарий
+    } else if (cmdU == "STRING" || cmdU == "STRINGLN") {
+      for (size_t i = 0; i < arg.length(); i++) hidKb.write((uint8_t)arg[i]);
+      if (cmdU == "STRINGLN") hidKb.write(KEY_RETURN);
+    } else if (cmdU == "DELAY") {
+      delay((uint32_t)arg.toInt());
+    } else if (cmdU == "DEFAULTDELAY" || cmdU == "DEFAULT_DELAY") {
+      defDelay = (uint32_t)arg.toInt();
+    } else {
+      // строка модификаторов и/или одной клавиши через пробел: CTRL ALT DEL, GUI r, ...
+      std::vector<String> parts;
+      String rest = ln;
+      int p;
+      while ((p = rest.indexOf(' ')) >= 0) {
+        parts.push_back(rest.substring(0, p));
+        rest = rest.substring(p + 1);
+      }
+      if (rest.length()) parts.push_back(rest);
+      std::vector<uint8_t> mods;
+      uint8_t finalCode = 0;
+      for (auto &part : parts) {
+        String w = part;
+        w.toUpperCase();
+        uint8_t mc;
+        if (duckyModCode(w, mc)) mods.push_back(mc);
+        else {
+          uint8_t kc = duckyKeyCode(w);
+          if (kc) finalCode = kc;
+          else if (part.length() == 1) finalCode = (uint8_t)part[0];
+        }
+      }
+      if (mods.size() || finalCode) {
+        for (auto m : mods) hidKb.press(m);
+        if (finalCode) hidKb.write(finalCode);
+        hidKb.releaseAll();
+      }
+    }
+    if (defDelay) delay(defDelay);
+    else delay(4);
+    if ((line & 7) == 0) {
+      Ev e = pollKeys();
+      header("BadUSB");
+      char b[20];
+      snprintf(b, sizeof b, "line %d", line);
+      txt("Running...", 120, 50, ACC, 2, A_C);
+      txt(b, 120, 74, C_DIM, 0, A_C);
+      footer("` stop");
+      present();
+      if (e.any && isBack(e)) stop = true;
+    }
+  }
+  f.close();
+  hidKb.releaseAll();
+  toast(stop ? "Stopped" : "Done", stop ? C_WARN : C_OK, 1000);
+  usbLeave();
+}
+
+static void duckyList() {
+  SD.mkdir("/ducky");
+  File d = SD.open("/ducky");
+  std::vector<String> names;
+  if (d) {
+    File e = d.openNextFile();
+    while (e) {
+      String n = e.name();
+      if (!e.isDirectory() && (n.endsWith(".txt") || n.endsWith(".dd"))) names.push_back(n);
+      e = d.openNextFile();
+    }
+  }
+  if (names.empty()) {
+    infoCard("BadUSB", {"No scripts in /ducky", "Put a Ducky Script .txt", "file on the SD card first"});
+    return;
+  }
+  std::sort(names.begin(), names.end());
+  int r = popup("Run script", names);
+  if (r < 0) return;
+  duckyRun("/ducky/" + names[r]);
+}
+
+static void modBadusb() {
+  if (!sdMount()) {
+    toast("No SD card", C_BAD, 1200);
+    return;
+  }
+  int r = popup("BadUSB", {"Run script", "Syntax help"});
+  if (r == 0) duckyList();
+  else if (r == 1)
+    infoCard("Ducky Script", {"STRING text   STRINGLN text", "ENTER TAB ESC SPACE DELETE", "DELAY ms   DEFAULTDELAY ms",
+                               "CTRL ALT GUI SHIFT + key", "REM comment   /ducky/*.txt"});
+}
+
 // ---------- мышь на гироскопе ----------
 
 static void usbMouse() {
@@ -4080,10 +4258,11 @@ static void usbDisk() {
 }
 
 static void modUsb() {
-  int r = popup("USB mode", {"Keyboard", "Mouse (gyro)", "SD card drive"});
+  int r = popup("USB mode", {"Keyboard", "BadUSB script", "Mouse (gyro)", "SD card drive"});
   if (r < 0) return;
   if (r == 0) usbKeyboard();
-  else if (r == 1) usbMouse();
+  else if (r == 1) modBadusb();
+  else if (r == 2) usbMouse();
   else usbDisk();
 }
 
