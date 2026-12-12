@@ -25,8 +25,9 @@
 #include <esp_ota_ops.h>
 #include <esp_flash.h>
 #include <esp_system.h>
+#include <qrcodegen.h>
 
-#define KIT_VERSION "2.9"
+#define KIT_VERSION "3.0"
 #define IR_PIN 44
 #define IR_LEDC_CH 2
 #define SD_SCK 40
@@ -5162,12 +5163,51 @@ static void toolCalc() {
   }
 }
 
+// ---- QR-код на экране: свой текст/ссылка, или Wi-Fi точки доступа Kit для подключения телефона ----
+static void toolQr() {
+  int r = popup("QR code", {"Text / URL", apOn ? "Wi-Fi join (hotspot)" : "Wi-Fi join (not running)"});
+  if (r < 0) return;
+  String data;
+  if (r == 0) {
+    if (!textInput("Text", data, false, 140, 2) || !data.length()) return;
+  } else {
+    if (!apOn) {
+      toast("Start hotspot first", C_WARN, 1200);
+      return;
+    }
+    data = "WIFI:T:WPA;S:" + apSsid + ";P:" + apPass + ";;";
+  }
+  uint8_t tmp[qrcodegen_BUFFER_LEN_MAX], qr[qrcodegen_BUFFER_LEN_MAX];
+  bool ok = qrcodegen_encodeText(data.c_str(), tmp, qr, qrcodegen_Ecc_LOW, qrcodegen_VERSION_MIN, 14,
+                                  qrcodegen_Mask_AUTO, true);
+  if (!ok) {
+    toast("Too long for a QR code", C_BAD, 1300);
+    return;
+  }
+  int size = qrcodegen_getSize(qr);
+  int px = 124 / size;
+  if (px < 1) px = 1;
+  int w = size * px;
+  int ox = (240 - w) / 2, oy = (135 - w) / 2 - 3;
+  cv.fillSprite(0xFFFF);
+  for (int y = 0; y < size; y++)
+    for (int x = 0; x < size; x++)
+      if (qrcodegen_getModule(qr, x, y)) cv.fillRect(ox + x * px, oy + y * px, px, px, 0x0000);
+  present();
+  while (true) {
+    Ev e = pollKeys();
+    if (e.any) break;
+    delay(20);
+  }
+}
+
 static void modTools() {
   while (true) {
-    int r = popup("Tools", {"Stopwatch", "Timer", "Calculator"});
+    int r = popup("Tools", {"Stopwatch", "Timer", "Calculator", "QR code"});
     if (r == 0) toolStopwatch();
     else if (r == 1) toolTimer();
     else if (r == 2) toolCalc();
+    else if (r == 3) toolQr();
     else break;
   }
 }
